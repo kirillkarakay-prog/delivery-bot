@@ -190,31 +190,52 @@ def shift_summary(shift_id, user_id):
 def parse_suggestions(payload):
     """
     Приводит ответ сайта к списку адресов.
-    Неполные результаты и адреса не из Краснодара не принимаются.
+    Принимает только адреса Краснодара с корректными координатами.
     """
+    list_keys = (
+        "result", "suggestions", "addresses",
+        "results", "data", "items",
+    )
     items = payload
 
-    if isinstance(items, dict):
-        for key in ("suggestions", "addresses", "results", "data"):
-            candidate = items.get(key)
+    if isinstance(payload, dict):
+        items = None
+
+        for key in list_keys:
+            candidate = payload.get(key)
+
             if isinstance(candidate, list):
                 items = candidate
                 break
+
             if isinstance(candidate, dict):
-                for nested_key in (
-                    "suggestions", "addresses", "results", "items"
-                ):
+                for nested_key in list_keys:
                     nested = candidate.get(nested_key)
                     if isinstance(nested, list):
                         items = nested
                         break
-                if isinstance(items, list):
+
+                if items is not None:
                     break
 
     if not isinstance(items, list):
         raise SiteError(
             "Сайт вернул незнакомый формат списка адресов. "
             "Заказ не сохранён."
+        )
+
+    def clean_text(value):
+        if isinstance(value, str):
+            return value.strip()
+        return ""
+
+    def normalize_city(value):
+        return (
+            clean_text(value)
+            .casefold()
+            .removeprefix("г. ")
+            .removeprefix("г ")
+            .strip()
         )
 
     result = []
@@ -228,31 +249,49 @@ def parse_suggestions(payload):
         if not isinstance(details, dict):
             details = {}
 
-        address = (
-            item.get("unrestricted_value")
-            or item.get("value")
-            or item.get("address")
-            or item.get("label")
+        city = (
+            clean_text(item.get("city"))
+            or clean_text(details.get("city"))
         )
-        if not isinstance(address, str) or not address.strip():
-            continue
 
-        address = address.strip()
+        # Сначала пробуем готовую строку адреса.
+        address = ""
+        for field in (
+            "unrestricted_value", "value", "address", "label"
+        ):
+            address = clean_text(item.get(field))
+            if address:
+                break
 
-        city = details.get("city") or item.get("city")
-        if isinstance(city, str) and city.strip():
-            normalized = city.strip().casefold()
-            normalized = normalized.removeprefix("г. ").removeprefix("г ")
-            is_krasnodar = normalized == "краснодар"
+        # Если готовой строки нет, собираем её из частей.
+        if not address:
+            street = (
+                clean_text(item.get("street"))
+                or clean_text(details.get("street"))
+            )
+
+            house = item.get("house")
+            if house is None:
+                house = details.get("house")
+
+            if isinstance(house, (str, int)) and not isinstance(house, bool):
+                house = str(house).strip()
+            else:
+                house = ""
+
+            if not city or not street or not house:
+                continue
+
+            address = f"{city}, {street}, {house}"
+
+        # city_id не используем для проверки города.
+        if city:
+            is_krasnodar = normalize_city(city) == "краснодар"
         else:
-            # Проверяем отдельную часть адреса, а не подстроку:
-            # "Краснодарский край" не считается городом Краснодар.
-            parts = [
-                part.strip().casefold()
-                .removeprefix("г. ").removeprefix("г ")
+            is_krasnodar = any(
+                normalize_city(part) == "краснодар"
                 for part in address.split(",")
-            ]
-            is_krasnodar = "краснодар" in parts
+            )
 
         if not is_krasnodar:
             continue
@@ -273,16 +312,20 @@ def parse_suggestions(payload):
         if lon is None:
             lon = details.get("lon")
 
+        if isinstance(lat, bool) or isinstance(lon, bool):
+            continue
+
         try:
             lat = float(lat)
             lon = float(lon)
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             continue
 
+        # Эта проверка также отбрасывает NaN и бесконечность.
         if not (-90 <= lat <= 90 and -180 <= lon <= 180):
             continue
 
-        key = (address, lat, lon)
+        key = (address.casefold(), lat, lon)
         if key in seen:
             continue
         seen.add(key)
